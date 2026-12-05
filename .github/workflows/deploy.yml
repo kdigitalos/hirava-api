@@ -1,0 +1,99 @@
+# Test every push; deploy dev/qa/main to AWS ECS (Fargate).
+#
+# Deploys only branches listed in the repository variable AWS_DEPLOY_BRANCHES (comma-separated, e.g. main or dev,qa,main).
+# Each GitHub environment (dev, qa, production) then needs these variables (Settings -> Environments):
+#   AWS_REGION        e.g. ap-south-1
+#   AWS_ROLE_ARN      IAM role GitHub assumes through OIDC (no AWS keys are stored in GitHub)
+#   ECR_REPOSITORY    e.g. hirava-api
+#   ECS_CLUSTER       e.g. hirava-dev
+#   ECS_SERVICE       e.g. hirava-api
+#   ECS_TASK_FAMILY   e.g. hirava-dev-api
+#   CONTAINER_NAME    e.g. api
+# Add required reviewers to the "production" environment so main waits for approval.
+# Database migrations are not run here; they stay a separate, approved step.
+name: Test and deploy API
+
+on:
+  push:
+    branches: [dev, qa, main]
+  pull_request:
+    branches: [dev, qa, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: api-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: hirava
+          POSTGRES_PASSWORD: ci-only-password
+          POSTGRES_DB: hirava_ci
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U hirava -d hirava_ci" --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      # A throwaway database inside the CI runner; never a shared database.
+      HIRAVA_TEST_POSTGRES_URL: postgresql+psycopg://hirava:ci-only-password@localhost:5432/hirava_ci
+      # The app reads its settings on import; CI has no .env, so point it at the same throwaway database.
+      DATABASE_URL: postgresql+psycopg://hirava:ci-only-password@localhost:5432/hirava_ci
+      JWT_SECRET: ci-only-signing-key-not-used-anywhere-else-0000
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: uv sync --locked --all-extras
+      - name: Tests
+        run: uv run pytest -q -p no:warnings
+
+  deploy:
+    needs: test
+    if: github.event_name != 'pull_request' && contains(format(',{0},', vars.AWS_DEPLOY_BRANCHES), format(',{0},', github.ref_name))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ github.ref_name == 'main' && 'production' || github.ref_name }}
+    permissions:
+      contents: read
+      id-token: write   # OIDC sign-in to AWS
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Build and push image
+        id: image
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:${{ github.sha }}
+        run: |
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
+          echo "uri=$IMAGE" >> "$GITHUB_OUTPUT"
+      - name: Current task definition
+        run: aws ecs describe-task-definition --task-definition "${{ vars.ECS_TASK_FAMILY }}" --query taskDefinition > task-definition.json
+      - id: render
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-definition.json
+          container-name: ${{ vars.CONTAINER_NAME }}
+          image: ${{ steps.image.outputs.uri }}
+      - name: Deploy (rolls back automatically if the new version is unhealthy)
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render.outputs.task-definition }}
+          cluster: ${{ vars.ECS_CLUSTER }}
+          service: ${{ vars.ECS_SERVICE }}
+          wait-for-service-stability: true
